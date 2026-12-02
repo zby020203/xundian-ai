@@ -55,5 +55,5 @@
     "human_review_confidence": 0.6,
     "label_priority": ["套拍-相似图", "套拍-同店多门店", "空瓶", "场景错误", "纵深不足", "正常陈列"]
   },
-  "enabled_categories": null
+  "enabled_categories": ["场景错误"]
 }

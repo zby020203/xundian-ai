@@ -89,7 +89,22 @@ class Pipeline:
         prescreen_out = self.prescreen.predict(rgb)
         timings["prescreen"] = round(time.time() - t, 3)
         stages["prescreen"] = prescreen_out
-        filtered = prescreen_out.get("status") == "ok" and not prescreen_out.get("pass_through", True)
+        raw_filtered = prescreen_out.get("status") == "ok" and not prescreen_out.get("pass_through", True)
+        # 覆盖守卫：B 只会筛它学过的类别。若本期启用的 VLM 依赖类里有 B 不会的，
+        # 强制直通——宁可多跑 VLM，绝不把“没查”洗成“没问题”（逐类交付 rollout 期的安全保险）。
+        enabled = self.cfg.get("enabled_categories", None)
+        if enabled is None:
+            required = set(fusion.VLM_DEPENDENT_RULES)
+        else:
+            required = {r for r in fusion.VLM_DEPENDENT_RULES
+                        if fusion.RULE_TO_LABEL.get(r) in set(enabled)}
+        covered = set(self.prescreen.categories)
+        coverage_ok = required <= covered
+        filtered = raw_filtered and coverage_ok
+        if raw_filtered and not coverage_ok:
+            prescreen_out["coverage_gap"] = True
+            log.warning("[prescreen] 覆盖不足：启用VLM类%s 超出 B 覆盖%s，强制直通保正确性",
+                        sorted(required), sorted(covered))
         log.info("[prescreen] %.2fs -> status=%s pass_through=%s scores=%s%s",
                  timings["prescreen"], prescreen_out.get("status"),
                  prescreen_out.get("pass_through"), prescreen_out.get("scores"),
@@ -199,6 +214,8 @@ class Pipeline:
         ps_status = prescreen_out.get("status")
         if ps_status != "ok":
             degraded.append(prescreen_out.get("degraded") or f"prescreen:{ps_status}")
+        if prescreen_out.get("coverage_gap"):
+            degraded.append("prescreen:coverage_gap_forced_passthrough")
         if not self.detector_enabled:
             degraded.append("detect:disabled")
         elif det.get("status") != "ok":

@@ -21,6 +21,11 @@ RULE_TO_LABEL = {
     "depth": "纵深不足",
 }
 
+# 依赖 VLM 输出的单图规则（模型 B 预筛可覆盖的类别）。
+# reuse_other_store 走检索、不依赖 VLM，故覆盖守卫只校验这几类：
+# B 硬过滤的前提是它覆盖全部启用的 VLM 依赖类，否则被滤图的这些类将永不被判。
+VLM_DEPENDENT_RULES = frozenset({"screen", "empty_bottle", "scene_error", "depth"})
+
 
 def fuse(hits: Dict[str, tuple], vlm_ok: bool, cfg: Dict[str, object],
          enabled_categories=None) -> Dict[str, object]:
