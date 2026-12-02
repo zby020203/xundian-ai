@@ -13,11 +13,14 @@ import os
 import time
 from typing import Dict, Optional
 
+import numpy as np
+
 from . import fusion, imageops, rules
 from .config import Config
 from .detect import Detector
 from .embed import Embedder
 from .logutil import get_logger
+from .prescreen import Prescreen
 from .retrieve import Index
 from .vlm import VLMClient
 
@@ -29,15 +32,17 @@ class Pipeline:
         self.cfg = cfg or Config.load()
         self.use_vlm = use_vlm
         self.use_detector = use_detector
+        self.detector_enabled = use_detector and bool(self.cfg.get("detector.enabled", True))
         self.detector = Detector(self.cfg.get("detector", {}), self.cfg.abspath("paths.model_root"))
+        self.prescreen = Prescreen(self.cfg.get("prescreen", {}))
         self.vlm = VLMClient(self.cfg.get("vlm", {}))
         self.embedder = Embedder(self.cfg.get("embedder", {}))
         self.index = Index.load(self.cfg.abspath("paths.index_path"))
-        log.info("初始化：VLM=%s%s | 检测=%s%s | 索引=%d 条%s",
+        log.info("初始化：预筛=%s | VLM=%s%s | 检测=%s | 索引=%d 条%s",
+                 self.prescreen.status,
                  "开" if use_vlm else "关",
                  f"({self.cfg.get('vlm.model', '?')} via {self.vlm.api})" if use_vlm else "",
-                 "开" if use_detector else "关",
-                 f"({self.cfg.get('detector.weights', '?')})" if use_detector else "",
+                 "开" if self.detector_enabled else "关（架构移除，配置关闭）",
                  self.index.size,
                  "" if self.index.size else "（未建，跨图规则不可用）")
         # 换模型时最容易忘改的两个开关，开局就亮出来，不用等到看结果才发现口径不对。
@@ -78,9 +83,21 @@ class Pipeline:
                  " 模糊!" if q["blurry"] else "", q["composite"], q["composite_corr"], q["moire"],
                  " 尺寸偏小!" if q["too_small"] else "")
 
+        # ---- 模型 B 预筛（质量之后、检索之前）----
+        rgb = np.asarray(im)
+        t = time.time()
+        prescreen_out = self.prescreen.predict(rgb)
+        timings["prescreen"] = round(time.time() - t, 3)
+        stages["prescreen"] = prescreen_out
+        filtered = prescreen_out.get("status") == "ok" and not prescreen_out.get("pass_through", True)
+        log.info("[prescreen] %.2fs -> status=%s pass_through=%s scores=%s%s",
+                 timings["prescreen"], prescreen_out.get("status"),
+                 prescreen_out.get("pass_through"), prescreen_out.get("scores"),
+                 "（预筛排除，跳过 VLM）" if filtered else "")
+
         det = {"status": "skipped", "target": self.detector.target,
                "bottles": [], "n_bottles": 0, "rows": 0}
-        if self.use_detector:
+        if self.detector_enabled:
             log.info("[detect] YOLO 推理中（imgsz=%s device=%s，CPU 上约 20~60s）...",
                      self.cfg.get("detector.imgsz", 1280), self.cfg.get("detector.device", "cpu"))
             t = time.time()
@@ -91,7 +108,7 @@ class Pipeline:
                      det.get("n_bottles"), det.get("rows"),
                      "" if det.get("status") == "ok" else f"（{det.get('error', '')}）")
         else:
-            log.info("[detect] 跳过（--no-detect），无 CV 佐证（target=%s 语义仍参与安全阀）",
+            log.info("[detect] 跳过（架构移除/配置关闭或 --no-detect），无 CV 佐证（target=%s 语义仍参与安全阀）",
                      self.detector.target)
         stages["detect"] = det
 
@@ -121,7 +138,10 @@ class Pipeline:
         stages["retrieval"] = {"status": emb_status, "index_size": self.index.size, "matches": matches[:3]}
 
         vlm_out: Dict[str, object] = {"status": "skipped"}
-        if self.use_vlm:
+        if filtered:
+            vlm_out = {"status": "prescreen_filtered"}
+            log.info("[vlm] 预筛排除，跳过 VLM（各类可疑概率低于阈值）")
+        elif self.use_vlm:
             t = time.time()
             if self.vlm.available():
                 vlm_out = self.vlm.judge(im)
@@ -166,7 +186,9 @@ class Pipeline:
                 log.info("[rule:%s] 命中 conf=%.2f | %s", name, conf, ev)
             else:
                 log.debug("[rule:%s] 未命中 | %s", name, ev)
-        verdict = fusion.fuse(hits, str(vlm_out.get("status")) == "ok", self.cfg.get("fusion", {}))
+        vlm_ok = str(vlm_out.get("status")) == "ok" or filtered
+        verdict = fusion.fuse(hits, vlm_ok, self.cfg.get("fusion", {}),
+                              self.cfg.get("enabled_categories", None))
         timings["total"] = round(time.time() - t0, 3)
         log.info("[fusion] %s | 多标签=%s | conf=%s | route=%s | total=%.1fs",
                  verdict["label_main"], ",".join(verdict["label_all"]) or "-",
@@ -174,8 +196,11 @@ class Pipeline:
 
         # ---- 降级声明：任何没真正跑的环节都必须写在这里 ----
         degraded = []
-        if not self.use_detector:
-            degraded.append("detect:disabled_by_flag")
+        ps_status = prescreen_out.get("status")
+        if ps_status != "ok":
+            degraded.append(prescreen_out.get("degraded") or f"prescreen:{ps_status}")
+        if not self.detector_enabled:
+            degraded.append("detect:disabled")
         elif det.get("status") != "ok":
             degraded.append(f"detect:{det.get('status')}")
         if not self.use_vlm:

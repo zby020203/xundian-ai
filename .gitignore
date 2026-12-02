@@ -6,12 +6,21 @@
 *.safetensors
 *.gguf
 *.ckpt
+# JAX / TensorFlow 权重封装，本项目只用 PyTorch
+*.msgpack
+*.h5
 
 # Ollama 模型本地缓存（GB 级二进制）
 /Qwen-VL-2B/
 /manifests/
 /manifests-v2/
 /metadata/
+
+# HuggingFace 本地模型目录（整目录排除，权重与分词器文件均可重新下载）
+/clip-vit-large-patch14/
+/dinov2-base/
+# hf CLI 的缓存目录（HF_HOME）
+/.hf-cache/
 
 # ===== 原始素材与压缩包 =====
 /zips/

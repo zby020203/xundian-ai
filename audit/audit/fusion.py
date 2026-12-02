@@ -22,12 +22,25 @@ RULE_TO_LABEL = {
 }
 
 
-def fuse(hits: Dict[str, tuple], vlm_ok: bool, cfg: Dict[str, object]) -> Dict[str, object]:
-    """hits: {rule_name: (bool, confidence, evidence)}"""
+def fuse(hits: Dict[str, tuple], vlm_ok: bool, cfg: Dict[str, object],
+         enabled_categories=None) -> Dict[str, object]:
+    """hits: {rule_name: (bool, confidence, evidence)}
+
+    enabled_categories：切片契约。None=五类全启用（向后兼容）；传列表则仅评估启用类别，
+    其余类别进 not_evaluated——绝不把“没查”伪装成“查过没问题”。
+    """
     priority: List[str] = cfg.get("label_priority", [
         "套拍-相似图", "套拍-同店多门店", "空瓶", "场景错误", "纵深不足", "正常陈列",
     ])
     human_thr = float(cfg.get("human_review_confidence", 0.6))
+
+    if enabled_categories is not None:
+        enabled = set(enabled_categories)
+        keep = {r for r, lab in RULE_TO_LABEL.items() if lab in enabled}
+        hits = {r: h for r, h in hits.items() if r in keep}
+        not_eval = sorted(set(RULE_TO_LABEL.values()) - enabled)
+    else:
+        not_eval = []
 
     found: Dict[str, float] = {}
     evidence: List[str] = []
@@ -48,13 +61,17 @@ def fuse(hits: Dict[str, tuple], vlm_ok: bool, cfg: Dict[str, object]) -> Dict[s
 
     labels = [k for k in priority if k in found]
     if not labels:
+        reason = "各阶段均未命中异常规则" if vlm_ok else "VLM 不可用，仅完成规则初筛"
+        if not_eval:
+            reason += f"（本期仅评估启用类别；{'、'.join(not_eval)} 为 not_evaluated）"
         return {
             "label_main": "正常陈列",
             "label_all": [],
             "confidence": 0.5 if vlm_ok else 0.3,
             "route": "human" if not vlm_ok else "auto",
             "evidence": evidence,
-            "reason": "各阶段均未命中异常规则" if vlm_ok else "VLM 不可用，仅完成规则初筛",
+            "reason": reason,
+            "not_evaluated": not_eval,
         }
 
     main = labels[0]
@@ -75,4 +92,5 @@ def fuse(hits: Dict[str, tuple], vlm_ok: bool, cfg: Dict[str, object]) -> Dict[s
         "route": route,
         "evidence": evidence,
         "reason": reason,
+        "not_evaluated": not_eval,
     }

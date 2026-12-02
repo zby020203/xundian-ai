@@ -11,7 +11,18 @@
     "composite_corr_threshold": 0.85,
     "watermark_top_ratio": 0.15
   },
+  "prescreen": {
+    "enabled": true,
+    "backbone": "dinov2",
+    "model_path": "../dinov2-base",
+    "resolution": 224,
+    "device": "cpu",
+    "head_path": "",
+    "categories": ["scene_error"],
+    "threshold": 0.5
+  },
   "detector": {
+    "enabled": false,
     "weights": "yolo26n.pt",
     "target": "bottle",
     "imgsz": 1280,
@@ -43,5 +54,6 @@
   "fusion": {
     "human_review_confidence": 0.6,
     "label_priority": ["套拍-相似图", "套拍-同店多门店", "空瓶", "场景错误", "纵深不足", "正常陈列"]
-  }
+  },
+  "enabled_categories": null
 }
