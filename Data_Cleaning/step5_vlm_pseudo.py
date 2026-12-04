@@ -83,7 +83,7 @@ CSV_FIELDS = [
     "empty_bottle", "depth_insufficient", "scene_error", "is_screen",
     "scene", "evidence", "confidence",
     "pseudo_scene", "pseudo_depth", "pseudo_empty", "pseudo_screen", "scene_disagree",
-    "label_source", "model", "prompt_version", "status", "error", "washed_at",
+    "missing_fields", "label_source", "model", "prompt_version", "status", "error", "washed_at",
 ]
 
 
@@ -124,34 +124,45 @@ def sample_random(rows: list, categories: list, total: int, seed: int) -> list:
     return picked
 
 
-def _bool(x) -> bool:
-    return str(x).strip().lower() in ("true", "1", "yes", "y", "是")
+def _tri_bool(x):
+    """三态布尔：1=true / 0=false / ""=缺失或不可解析（绝不当负例）。
+
+    关键：模型漏输字段时 p.get(k) 为 None，必须归 unknown 而非 False，
+    否则“模型没说”会被静默洗成“明确没问题”的假负例污染训练集。
+    """
+    if x is None:
+        return ""
+    s = str(x).strip().lower()
+    if s in ("true", "1", "yes", "y", "是"):
+        return 1
+    if s in ("false", "0", "no", "n", "否"):
+        return 0
+    return ""
 
 
 def derive_tri_state(p: dict) -> dict:
     """从模型直出标签推导每类三态伪标签（标签直出口径）。
 
-    1=positive, 0=negative, ""=unknown/不适用（排除出训练）。
-    - 空瓶：≥1 即实锤（模型 empty_bottle 布尔）。
-    - 纵深：true→1 / false→0 / unknown→""（遮挡不判，绝不当负样本）。
+    1=positive, 0=negative, ""=unknown/不适用/模型未说（排除出训练）。
+    - 空瓶/纵深/场景/拍屏均走 _tri_bool：缺失或不可解析→""，绝不静默当负例。
+    - 纵深 true→1 / false→0 / unknown→""（遮挡不判）。
     - 场景：模型直出 scene_error 为标签；另用 scene 枚举按白名单交叉核对，
       不一致置 scene_disagree=1 供人工优先复核（QA 旗标，不覆盖标签）。
-    - 拍屏(is_screen)时摆拍三类不适用，置 ""（主问题归套拍-相似图）。
+    - 拍屏(is_screen 明确=1)时摆拍三类不适用，置 ""；is_screen 缺失时不假设它是拍屏。
     """
-    is_screen = _bool(p.get("is_screen"))
-    out = {"screen": 1 if is_screen else 0, "disagree": ""}
-    if is_screen:
+    screen = _tri_bool(p.get("is_screen"))
+    out = {"screen": screen, "disagree": ""}
+    if screen == 1:
         out["scene"] = out["depth"] = out["empty"] = ""
         return out
-    out["empty"] = 1 if _bool(p.get("empty_bottle")) else 0
-    d = str(p.get("depth_insufficient", "unknown")).strip().lower()
-    out["depth"] = 1 if d in ("true", "yes", "1") else (0 if d in ("false", "no", "0") else "")
-    model_err = _bool(p.get("scene_error"))
-    out["scene"] = 1 if model_err else 0
+    out["empty"] = _tri_bool(p.get("empty_bottle"))
+    out["depth"] = _tri_bool(p.get("depth_insufficient"))
+    model_err = _tri_bool(p.get("scene_error"))
+    out["scene"] = model_err
     scene = str(p.get("scene", "unknown")).strip().lower()
-    if scene in _SCENE_KNOWN:
+    if model_err != "" and scene in _SCENE_KNOWN:
         derived_err = scene not in vlm.SCENE_WHITELIST
-        out["disagree"] = 1 if derived_err != model_err else 0
+        out["disagree"] = 1 if derived_err != (model_err == 1) else 0
     return out
 
 
@@ -367,6 +378,12 @@ def main() -> int:
                 for k in ("empty_bottle", "depth_insufficient", "scene_error",
                           "is_screen", "scene", "evidence", "confidence"):
                     row[k] = p.get(k, "")
+                # 缺字段可见化：模型漏输标签字段时告警+记录，对应标签已置 unknown（不当负例）。
+                missing = [k for k in ("empty_bottle", "depth_insufficient", "scene_error", "is_screen")
+                           if p.get(k) is None]
+                if missing:
+                    row["missing_fields"] = ";".join(missing)
+                    log.warning("[wash] %s 模型缺字段 %s → 对应标签置 unknown（绝不当负例）", iid, missing)
                 tri = derive_tri_state(p)
                 row["pseudo_scene"] = tri["scene"]
                 row["pseudo_depth"] = tri["depth"]
