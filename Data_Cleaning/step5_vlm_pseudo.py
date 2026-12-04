@@ -170,6 +170,13 @@ def call_cloud(api: dict, im: Image.Image, api_key: str) -> dict:
         "temperature": float(api.get("temperature", 0.1)),
         "max_tokens": int(api.get("max_tokens", 1500)),
     }
+    # 思考开关：Qwen3 系混合思考模型可能默认开思考，把 token 预算耗在 reasoning 上
+    # 导致 content 恒空（本地 qwen3-vl:2b 实测坑）。洗数据要直接 JSON，默认关思考。
+    # 三态：false/true 下发 enable_thinking；null 省略该参数（模型不支持时用，避免 400）。
+    # 注意：百炼兼容层开思考(true)通常要求 stream=true，本脚本非流式，故洗数据保持 false。
+    et = api.get("enable_thinking", False)
+    if et is not None:
+        payload["enable_thinking"] = bool(et)
     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
     retries = int(api.get("retries", 2))
     last_err = ""
@@ -185,9 +192,22 @@ def call_cloud(api: dict, im: Image.Image, api_key: str) -> dict:
                     continue
                 return {"status": "error", "error": last_err}
             data = r.json()
-            text = str((data.get("choices") or [{}])[0].get("message", {}).get("content") or "")
+            choice = (data.get("choices") or [{}])[0]
+            msg = choice.get("message", {}) or {}
+            text = str(msg.get("content") or "")
+            finish = choice.get("finish_reason")
+            usage = data.get("usage", {}) or {}
+            thinking = str(msg.get("reasoning_content") or msg.get("reasoning") or "")
             if not text.strip():
-                return {"status": "empty_response", "error": "模型输出为空", "raw": ""}
+                # 思考耗尽预算指纹：finish_reason=length + completion_tokens≈max_tokens + thinking 非空。
+                err = (f"模型输出为空（finish_reason={finish} "
+                       f"completion_tokens={usage.get('completion_tokens')} thinking_len={len(thinking)}）")
+                if thinking and finish == "length":
+                    err += "——疑似思考耗尽 token 预算，确认 wash.api.enable_thinking=false"
+                log.error("[cloud] %s", err)
+                return {"status": "empty_response", "error": err, "raw": ""}
+            log.debug("[cloud] finish_reason=%s completion_tokens=%s thinking_len=%s",
+                      finish, usage.get("completion_tokens"), len(thinking))
             parsed = vlm.VLMClient._parse(text)
             if parsed.get("parse_error"):
                 return {"status": "parse_error", "error": "输出无法解析为 JSON", "raw": text[:300]}

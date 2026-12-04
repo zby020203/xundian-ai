@@ -49,6 +49,7 @@
       "timeout": 120,
       "max_tokens": 1500,
       "temperature": 0.1,
+      "enable_thinking": false,
       "image_max_side": 1024,
       "delay_seconds": 1.0,
       "retries": 2
