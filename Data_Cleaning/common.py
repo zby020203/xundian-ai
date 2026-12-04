@@ -33,6 +33,14 @@ MANIFEST_PATH = OUTPUTS / "index_manifest.csv"
 WORKLIST_PATH = OUTPUTS / "annotation_worklist.csv"
 SUMMARY_PATH = OUTPUTS / "run_summary.json"
 
+# 洗数据历史口径归档区：主表永远只留当前 prompt_version，旧版 CSV 与原始响应 JSONL
+# 成对移进这里（花过 API 额度的基线不能丢，且是 A/B 对比的 --old）。目录名做成常量，
+# step5 归档与 compare_wash 找基线共用同一处定义，避免两边路径漂移。
+WASH_ARCHIVE_NAME = "wash_archive"
+WASH_ARCHIVE = OUTPUTS / WASH_ARCHIVE_NAME
+# 流水线运行日志（step3*.log/.err 等瞬态噪声），与数据表分开存放。
+LOGS = OUTPUTS / "logs"
+
 # 主表列契约：业务元数据 → 五类候选 → 真值层 → 质量/预处理 → 抽样/切分
 MASTER_COLUMNS = [
     "image_id", "image_path", "match_path",

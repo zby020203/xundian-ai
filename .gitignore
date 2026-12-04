@@ -29,9 +29,15 @@
 # ===== Data_Cleaning 产物（代码与表进库，图副本与日志不进）=====
 # 截水印干净图副本 3.87GB，step3 --materialize 可再生，性质同 data/images/
 /Data_Cleaning/canonical/
-# 运行日志（瞬态噪声）
+# 运行日志（瞬态噪声）：根级历史文件 + logs/ 子目录都要盖住
+# （只写 outputs/*.log 不递归，日志搬进 logs/ 后会重新变成未跟踪文件）
 /Data_Cleaning/outputs/*.log
 /Data_Cleaning/outputs/*.err
+/Data_Cleaning/outputs/logs/
+# 注：outputs/wash_archive/ 故意不排除——里面是花过 API 额度的历史口径基线
+# （CSV + 原始响应 JSONL），不可再生且是 A/B 对比依据，性质同已跟踪的 outputs 表。
+# 临时探针/分析脚本（下划线开头，用完即删）：防止 git add -A 把 scratch 文件带进历史
+/Data_Cleaning/_*.py
 
 # ===== 第三方源码（不是本项目代码，建议改用 git submodule）=====
 /ultralytics-main/

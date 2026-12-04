@@ -15,10 +15,11 @@ CSV 按 image_id join，输出：
 ----
     python compare_wash.py                                   # 默认 v2 基线 vs 当前主表，聚焦 depth
     python compare_wash.py --focus all
-    python compare_wash.py --old outputs/wash_pseudo_wash_v2.csv --new outputs/wash_pseudo.csv
+    python compare_wash.py --old outputs/wash_archive/wash_pseudo_wash_v2.csv --new outputs/wash_pseudo.csv
     python compare_wash.py --focus depth --limit 30
 
-口径版本升级时 step5 会自动把旧行归档成 wash_pseudo_<旧版本>.csv，那就是 --old 的默认值。
+口径版本升级时 step5 会自动把旧行归档成 wash_archive/wash_pseudo_<旧版本>.csv（原始响应
+JSONL 同版本成对归档），那就是 --old 的默认值。多版基线共存时用 --old 显式指定。
 """
 from __future__ import annotations
 
@@ -48,10 +49,24 @@ def tri(v) -> str:
     return "unknown"
 
 
+def default_old_path() -> Path:
+    """基线默认取归档区的 v2；兼容归档机制上线前平铺在 outputs 根的旧文件。"""
+    p = common.WASH_ARCHIVE / "wash_pseudo_wash_v2.csv"
+    if p.exists():
+        return p
+    legacy = common.OUTPUTS / "wash_pseudo_wash_v2.csv"
+    return legacy if legacy.exists() else p
+
+
 def load_ok(path: Path) -> dict:
     """只取 status=ok 的行；同 image_id 多行时保留最后一条（最新一次成功）。"""
     if not path.exists():
-        raise SystemExit(f"[compare] 找不到文件：{path}")
+        arch = common.WASH_ARCHIVE
+        avail = sorted(p.name for p in arch.glob("wash_pseudo_*.csv")) if arch.exists() else []
+        hint = (f"\n[compare] 归档区现有基线：{', '.join(avail)}（用 --old 指定其中一个）"
+                if avail else
+                "\n[compare] 归档区还没有基线：先跑一次口径升级后的 step5，旧结果会自动归档")
+        raise SystemExit(f"[compare] 找不到文件：{path}{hint}")
     out = {}
     skipped = 0
     with open(path, "r", encoding="utf-8-sig", newline="") as f:
@@ -75,7 +90,8 @@ def flip_kind(a: str, b: str) -> str:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="洗数据两版口径 A/B 对比")
-    ap.add_argument("--old", default=None, help="基线 CSV（默认 outputs/wash_pseudo_wash_v2.csv）")
+    ap.add_argument("--old", default=None,
+                    help="基线 CSV（默认 outputs/wash_archive/wash_pseudo_wash_v2.csv）")
     ap.add_argument("--new", default=None, help="新版 CSV（默认 outputs/wash_pseudo.csv）")
     ap.add_argument("--focus", default="depth", choices=list(CLASSES) + ["all"],
                     help="打印翻转明细的类别；all=四类都打")
@@ -83,7 +99,7 @@ def main() -> int:
     ap.add_argument("--out", default=None, help="对比结果 CSV 输出路径")
     args = ap.parse_args()
 
-    old_path = Path(args.old) if args.old else common.OUTPUTS / "wash_pseudo_wash_v2.csv"
+    old_path = Path(args.old) if args.old else default_old_path()
     new_path = Path(args.new) if args.new else common.OUTPUTS / "wash_pseudo.csv"
     old, new = load_ok(old_path), load_ok(new_path)
     ids = sorted(set(old) & set(new))

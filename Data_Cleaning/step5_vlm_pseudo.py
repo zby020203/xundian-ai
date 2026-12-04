@@ -293,28 +293,62 @@ def prune_stale(csv_path, sample_ids: set) -> int:
     return dropped
 
 
-def archive_other_versions(csv_path, cur_ver: str) -> tuple:
-    """把非当前 prompt_version 的旧口径行移出主表，归档到 wash_pseudo_<旧版本>.csv。
+def _split_jsonl(jsonl_path, cur_ver: str) -> tuple:
+    """按 prompt_version 切分原始响应 JSONL。
+
+    返回 (当前版本行列表, {旧版本: 行列表}, 无法归属行数)。解析失败或缺
+    prompt_version 的行一律留在主文件（宁可混着也不丢数据），单独计数告警。
+    """
+    if not jsonl_path.exists():
+        return [], {}, 0
+    keep, old, orphan = [], {}, 0
+    with open(jsonl_path, "r", encoding="utf-8") as f:
+        for line in f:
+            s = line.strip()
+            if not s:
+                continue
+            try:
+                ver = str(json.loads(s).get("prompt_version", "")).strip()
+            except Exception:
+                ver = ""
+            if not ver:
+                orphan += 1
+                keep.append(s)
+            elif ver == cur_ver:
+                keep.append(s)
+            else:
+                old.setdefault(ver, []).append(s)
+    return keep, old, orphan
+
+
+def archive_other_versions(csv_path, jsonl_path, cur_ver: str) -> tuple:
+    """把旧 prompt_version 的 CSV 行与 JSONL 原始响应成对移进 outputs/wash_archive/。
 
     为什么必需：改了提示词口径后，新旧标签混在同一列里下游无法分割；而那批旧行是
-    花过 API 额度的，不能直接丢——它们正好是 A/B 对比的基线。--no-resume 也先归档，
-    避免 "w" 覆写抹掉旧基线。主表重写走 .tmp + os.replace，中断不伤已有成果。
-    返回 (归档条数, 归档文件路径列表)。注：切回旧版本时主表已空，会全量重洗，
-    要复用旧结果就把归档文件拷回主表名。
+    花过 API 额度的，不能直接丢——它们正好是 A/B 对比的基线。CSV 与 JSONL 必须同版本
+    归档：只归 CSV 会让主表是纯新版、原始响应却混着旧版，溯源链断掉；且 JSONL 只追加
+    不归档会无界膨胀（实测 ~0.73KB/张，全量 8165 张一轮 ~5.8MB）。
+    --no-resume 也先归档，避免 "w" 覆写抹掉旧基线。主文件重写走 .tmp + os.replace，
+    中断不伤已有成果。返回 (CSV 归档条数, JSONL 归档条数, 归档文件路径列表)。
+    注：切回旧版本时主表已空，会全量重洗，要复用旧结果就把归档文件拷回主表名。
     """
     rows = _read_rows(csv_path)
-    if not rows:
-        return 0, []
     keep = [r for r in rows if str(r.get("prompt_version", "")).strip() == cur_ver]
     old = [r for r in rows if str(r.get("prompt_version", "")).strip() != cur_ver]
-    if not old:
-        return 0, []
+    jkeep, jold, jorphan = _split_jsonl(jsonl_path, cur_ver)
+    if not old and not jold:
+        return 0, 0, []
+    if jorphan:
+        log.warning("[version] JSONL 有 %s 行缺 prompt_version/解析失败，保留在主文件不归档", jorphan)
+
+    arch_dir = csv_path.parent / common.WASH_ARCHIVE_NAME
+    arch_dir.mkdir(parents=True, exist_ok=True)
+    files = []
     by_ver = {}
     for r in old:
         by_ver.setdefault(str(r.get("prompt_version", "")).strip() or "unknown", []).append(r)
-    files = []
     for ver, group in by_ver.items():
-        arch = csv_path.parent / f"{csv_path.stem}_{ver}{csv_path.suffix}"
+        arch = arch_dir / f"{csv_path.stem}_{ver}{csv_path.suffix}"
         new = not arch.exists()
         with open(arch, "a", encoding="utf-8-sig", newline="") as f:
             w = csv.DictWriter(f, fieldnames=CSV_FIELDS, extrasaction="ignore")
@@ -322,13 +356,27 @@ def archive_other_versions(csv_path, cur_ver: str) -> tuple:
                 w.writeheader()
             w.writerows(group)
         files.append(arch)
-    tmp = csv_path.parent / (csv_path.name + ".tmp")
-    with open(tmp, "w", encoding="utf-8-sig", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=CSV_FIELDS, extrasaction="ignore")
-        w.writeheader()
-        w.writerows(keep)
-    os.replace(tmp, csv_path)
-    return len(old), files
+    for ver, lines in jold.items():
+        arch = arch_dir / f"{jsonl_path.stem}_{ver}{jsonl_path.suffix}"
+        with open(arch, "a", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+        files.append(arch)
+
+    # 主文件原子重写：只留当前口径（JSONL 额外保留无法归属的行）
+    if old:
+        tmp = csv_path.parent / (csv_path.name + ".tmp")
+        with open(tmp, "w", encoding="utf-8-sig", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=CSV_FIELDS, extrasaction="ignore")
+            w.writeheader()
+            w.writerows(keep)
+        os.replace(tmp, csv_path)
+    if jold:
+        tmp = jsonl_path.parent / (jsonl_path.name + ".tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            if jkeep:
+                f.write("\n".join(jkeep) + "\n")
+        os.replace(tmp, jsonl_path)
+    return len(old), sum(len(v) for v in jold.values()), files
 
 
 def main() -> int:
@@ -455,10 +503,12 @@ def main() -> int:
     common.ensure_dirs()
     # 口径升级先归档：旧 prompt_version 的行移出主表存为基线，本次全量重洗（A/B 对比用）。
     cur_ver = str(cfg.get("prompt_version", PROMPT_VERSION))
-    archived, arch_files = archive_other_versions(csv_path, cur_ver)
-    if archived:
-        log.warning("[version] 口径=%s：%s 条旧口径行已归档到 %s，本次重洗",
-                    cur_ver, archived, ", ".join(p.name for p in arch_files))
+    archived, arch_jsonl, arch_files = archive_other_versions(csv_path, jsonl_path, cur_ver)
+    if archived or arch_jsonl:
+        log.warning("[version] 口径=%s：CSV %s 行 + 原始响应 %s 条已归档到 %s/，本次重洗",
+                    cur_ver, archived, arch_jsonl, arch_files[0].parent.name)
+        for p in arch_files:
+            log.info("[version]   基线文件：%s", p)
     # 断点续洗：只认 status=ok 为已完成；上次的失败行先清出 CSV 再重跑，避免同 id 重复行。
     ok_ids, failed_ids = resume_state(csv_path)
     sample_ids = {r.get("image_id", "") for r in valid} - {""}
