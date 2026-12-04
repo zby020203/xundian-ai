@@ -70,6 +70,8 @@ htmlcov/
 # ===== 密钥与本地配置（绝不上传）=====
 .env
 .env.*
+# 模板文件不含真 key，要进库给协作者参考（必须排在 .env.* 之后才生效）
+!.env.example
 *.key
 *.pem
 secrets/

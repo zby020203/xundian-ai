@@ -26,11 +26,13 @@ audit 包 __init__ 轻量（无 torch），vlm/rules 仅依赖 requests/PIL/nump
 ----
     # 先空跑：验证抽样与图片定位，不调 API、不花额度
     python step5_vlm_pseudo.py --dry-run
-    # 填好 config.json 的 wash.api.model（必须视觉模型，如 qwen-vl-max），设环境变量 key
-    #   PowerShell:  $env:DASHSCOPE_API_KEY="sk-xxxx"
+    # 填好 config.json 的 wash.api.model（必须视觉模型，如 qwen-vl-max），再配 key
+    #   推荐：仓库根 .env 写 DASHSCOPE_API_KEY=sk-xxxx（common.load_env 自动读取，已 gitignore）
+    #   或临时环境变量：  PowerShell:  $env:DASHSCOPE_API_KEY="sk-xxxx"
     python step5_vlm_pseudo.py
     python step5_vlm_pseudo.py --total 50 --model qwen-vl-max   # 覆盖参数
-    python step5_vlm_pseudo.py                                  # 重跑自动跳过已洗 image_id
+    python step5_vlm_pseudo.py                                  # 重跑只跳过成功行，失败行自动重跑
+    python step5_vlm_pseudo.py --keep-failed                     # 旧行为：已有行（含失败）全跳过
 
 申请清单：阿里云账号+实名 → 开通百炼 → 创建 API-KEY → 选对**视觉**模型并确认其免费额度
 → 出域许可覆盖该服务商。文本旗舰（qwen-max 系）看不了图，不能用于洗数据。
@@ -233,11 +235,54 @@ def call_cloud(api: dict, im: Image.Image, api_key: str) -> dict:
     return {"status": "error", "error": last_err}
 
 
-def already_done(csv_path) -> set:
+def _is_ok(r: dict) -> bool:
+    return str(r.get("status", "")).strip().lower() == "ok"
+
+
+def _read_rows(csv_path) -> list:
+    """读已有 wash CSV（无文件/无 image_id 的行剔除）。"""
     if not os.path.exists(csv_path):
-        return set()
+        return []
     with open(csv_path, "r", encoding="utf-8-sig", newline="") as f:
-        return {r["image_id"] for r in csv.DictReader(f) if r.get("image_id")}
+        return [r for r in csv.DictReader(f) if r.get("image_id")]
+
+
+def resume_state(csv_path) -> tuple:
+    """读已有 wash CSV，返回 (成功 image_id 集, 失败 image_id 集)，只读一轮。
+
+    关键修正：断点续洗的跳过集**只认 status=ok**。旧实现收集 CSV 里全部 image_id
+    不看状态，一次 key 填错/模型选错就会让整批 error/empty_response/parse_error 行
+    永久霸占名单，重跑全变 skipped，不删文件就再也洗不出东西。失败是一过性状态，
+    必须重试。需要旧行为时传 --keep-failed。
+    """
+    rows = _read_rows(csv_path)
+    ok = {r["image_id"] for r in rows if _is_ok(r)}
+    bad = {r["image_id"] for r in rows if not _is_ok(r)}
+    return ok, bad
+
+
+def prune_stale(csv_path, sample_ids: set) -> int:
+    """重写 wash CSV：清掉“本次会被重跑”的失败行，返回清理条数。
+
+    失败行原地留着，重试就会追加一条同 image_id 的新行；下游按 image_id join 会撞重。
+    成功行、以及不在本次样本内的行原样保留。先写 .tmp 再 os.replace，
+    中途断电/杀进程也不会把已有成果写坏。原始响应 JSONL 不去重，
+    它定位为逐步 attempt 日志，保留失败记录对诊断有用。
+    """
+    rows = _read_rows(csv_path)
+    if not rows:
+        return 0
+    keep = [r for r in rows if _is_ok(r) or r["image_id"] not in sample_ids]
+    dropped = len(rows) - len(keep)
+    if not dropped:
+        return 0
+    tmp = csv_path.parent / (csv_path.name + ".tmp")
+    with open(tmp, "w", encoding="utf-8-sig", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=CSV_FIELDS, extrasaction="ignore")
+        w.writeheader()
+        w.writerows(keep)
+    os.replace(tmp, csv_path)
+    return dropped
 
 
 def main() -> int:
@@ -251,6 +296,8 @@ def main() -> int:
                     help="抽样模式：random=按类别候选随机抽（默认）；stratified=按 alloc 分层配额")
     ap.add_argument("--dry-run", action="store_true", help="只抽样+校验图片定位，不调 API")
     ap.add_argument("--no-resume", action="store_true", help="不跳过已洗 image_id，从头重洗")
+    ap.add_argument("--keep-failed", action="store_true",
+                    help="旧行为：把失败行也当作已完成（默认失败行会自动重跑）")
     ap.add_argument("--log-level", default="info",
                     choices=["debug", "info", "warning", "error", "quiet"])
     args = ap.parse_args()
@@ -327,16 +374,37 @@ def main() -> int:
         log.error("[config] config.json 的 wash.api.model 为空。必须填**视觉模型** id"
                   "（如 qwen-vl-max / qwen3-vl-plus）；文本旗舰 qwen-max 系看不了图。")
         return 2
+    # key 优先级：--api-key > 真实环境变量 > 仓库根 .env（load_env 用 setdefault 不覆盖已有变量）
+    env_files = common.load_env()
+    if env_files:
+        log.info("[config] 已加载 %s", ", ".join(str(p) for p in env_files))
     api_key = args.api_key or os.environ.get(str(api.get("api_key_env", "DASHSCOPE_API_KEY")), "")
     if not api_key:
-        log.error("[config] 未提供 API key。设环境变量 %s 或传 --api-key（勿写进配置文件）。",
-                  api.get("api_key_env", "DASHSCOPE_API_KEY"))
+        log.error("[config] 未提供 API key。在 %s 写 %s=sk-xxxx（或设同名环境变量 / 传 --api-key），"
+                  "key 勿写进 config.json（该文件被 git 跟踪）。",
+                  common.ENV_CANDIDATES[0], api.get("api_key_env", "DASHSCOPE_API_KEY"))
         return 2
 
     common.ensure_dirs()
-    done = set() if args.no_resume else already_done(csv_path)
-    if done:
-        log.info("[resume] 已洗 %s 张，本次跳过", len(done))
+    # 断点续洗：只认 status=ok 为已完成；上次的失败行先清出 CSV 再重跑，避免同 id 重复行。
+    ok_ids, failed_ids = resume_state(csv_path)
+    sample_ids = {r.get("image_id", "") for r in valid} - {""}
+    retried = dropped = 0
+    if args.no_resume:
+        done = set()
+        log.info("[resume] --no-resume：CSV 从头覆写，%s 张全洗", len(valid))
+    elif args.keep_failed:
+        done = ok_ids | failed_ids
+        log.info("[resume] --keep-failed：已有 %s 行（含失败）全部跳过", len(done))
+    else:
+        done = ok_ids
+        retried = len((sample_ids & failed_ids) - ok_ids)
+        dropped = prune_stale(csv_path, sample_ids)
+        if done:
+            log.info("[resume] 已成功 %s 张，本次跳过", len(done))
+        if retried:
+            log.info("[resume] 上次失败 %s 张 → 本次重跑（已从 CSV 清出 %s 条旧失败行）",
+                     retried, dropped)
     new_file = not csv_path.exists() or args.no_resume
     fcsv = open(csv_path, "w" if args.no_resume else "a", encoding="utf-8-sig", newline="")
     writer = csv.DictWriter(fcsv, fieldnames=CSV_FIELDS)
@@ -407,6 +475,9 @@ def main() -> int:
 
     print("=" * 60)
     print(f"洗数据完成：{dict(stats)}")
+    if retried:
+        print(f"本次重跑历史失败 {retried} 张（已从 CSV 清出 {dropped} 条旧失败行）")
+        print("失败原因逐条见 wash_pseudo.csv 的 error 列 / wash_pseudo_raw.jsonl 的 raw 字段。")
     print("三态伪标签分布（pos/neg/unknown，unknown 排除出训练）：")
     for k, c in label_dist.items():
         print(f"  {k:8s}: {dict(c)}")
@@ -416,6 +487,7 @@ def main() -> int:
     common.bump_summary("step5_wash", {
         "stats": dict(stats),
         "label_dist": {k: dict(c) for k, c in label_dist.items()},
+        "retried_failed": retried, "stale_rows_pruned": dropped,
         "model": api["model"], "prompt_version": cfg.get("prompt_version", PROMPT_VERSION),
         "mode": mode, "csv": str(csv_path),
     })

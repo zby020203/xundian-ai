@@ -13,11 +13,15 @@ import csv
 import hashlib
 import importlib.util
 import json
+import os
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent          # .../巡店AI/Data_Cleaning
 REPO = ROOT.parent                              # .../巡店AI
+
+# .env 查找顺序：仓库根优先，本目录兜底。密钥只走这里，绝不写进 git 跟踪的 config.json。
+ENV_CANDIDATES = [REPO / ".env", ROOT / ".env"]
 DATA = REPO / "data"
 AUDIT = REPO / "audit"
 OUTPUTS = ROOT / "outputs"
@@ -54,6 +58,38 @@ WORKLIST_COLUMNS = [
 
 LABEL_COLS = ["label_empty_bottle", "label_depth", "label_scene", "label_screen"]
 CAND_COLS = ["cand_empty_bottle", "cand_depth", "cand_scene", "cand_screen"]
+
+
+def load_env(paths=None) -> list:
+    """把 .env 的 KEY=VALUE 注入 os.environ，返回实际加载的文件列表。
+
+    约定：
+    - 已存在的真实环境变量优先（setdefault 不覆盖），临时 `$env:X` 仍可压过 .env；
+    - 空值行跳过，避免造出一个"存在但为空"的假变量误导上游判断；
+    - 支持 `#` 行注释、空行、`export KEY=VALUE`、值两端成对引号。
+    不引 python-dotenv：yolo 环境未装该包，且本机有 DLL 拦截策略历史（pandas 被拦），
+    标准库十几行够用。
+    """
+    loaded = []
+    for p in paths or ENV_CANDIDATES:
+        p = Path(p)
+        if not p.exists():
+            continue
+        with open(p, "r", encoding="utf-8") as f:
+            for line in f:
+                s = line.strip()
+                if not s or s.startswith("#") or "=" not in s:
+                    continue
+                if s.startswith("export "):
+                    s = s[len("export "):].lstrip()
+                k, _, v = s.partition("=")
+                k, v = k.strip(), v.strip()
+                if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+                    v = v[1:-1]
+                if k and v:
+                    os.environ.setdefault(k, v)
+        loaded.append(p)
+    return loaded
 
 
 def load_config() -> dict:
