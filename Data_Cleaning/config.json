@@ -60,7 +60,7 @@
       "mode": "random",
       "categories": ["empty_bottle", "depth", "scene"]
     },
-    "prompt_version": "wash_v2",
+    "prompt_version": "wash_v3",
     "output_csv": "wash_pseudo.csv",
     "output_jsonl": "wash_pseudo_raw.jsonl"
   }

@@ -14,7 +14,7 @@
 - vlm._b64 缩略图、VLMClient._parse 解析（标签直出，不再走 _normalize 补偿层）；
 - 场景白名单交叉核对复用 vlm.SCENE_WHITELIST（已知枚举集本地镜像），与识别口径同源。
 audit 包 __init__ 轻量（无 torch），vlm/rules 仅依赖 requests/PIL/numpy，正常 import 即可。
-洗数据 PROMPT(wash_v2) 为**标签直出**：强模型直接输出空瓶/纵深/场景三类摆拍标签 + is_screen，
+洗数据 PROMPT(wash_v3) 为**标签直出**：强模型直接输出空瓶/纵深/场景三类摆拍标签 + is_screen，
 无需 2B 的观察补偿层；场景另保留 scene 枚举做白名单交叉核对（QA 旗标）。
 
 三态伪标签
@@ -64,15 +64,23 @@ log = get_logger("wash")
 _SCENE_KNOWN = vlm.SCENE_WHITELIST | {
     "snack_shelf", "other_shelf", "counter", "table", "outdoor", "storage", "screen", "other"}
 
-PROMPT_VERSION = "wash_v2"
+PROMPT_VERSION = "wash_v3"
 
 # 洗数据提示词（标签直出）：强模型直接打摆拍三类标签，口径写进提示词；看不清填 unknown，禁止猜测。
 # 空瓶≥1 即实锤（不设数量门槛）；纵深三态（遮挡=unknown）；场景白名单制；is_screen 作拍屏幕信号+摆拍护栏。
+# wash_v3 只改纵深条款（单变量，便于 A/B 归因）：从"认品牌"降为"认包装视觉族"，并堵住
+# "元气自家多 SKU 形态不同被误判他牌"与"元气他牌混放被当纵深不足"两个洞。
+# 空瓶条款暂不动：业务表「空瓶」口径与导师定义是否同义尚未人工裁决，改了会污染对比归因。
 WASH_PROMPT = """你是零售巡店图像审核员，直接给图片打摆拍问题标签。先看清证据再下结论，看不清的填 unknown，禁止猜测。
 元气森林产品：气泡水、外星人电解质水、维C水、维B水、冰茶、好望水。
 标签口径：
 - empty_bottle（空瓶）：陈列面出现≥1支无液体透明空瓶即 true（1支也实锤），没有=false。密封透明瓶默认有液体，仅当液面线清晰可见(低于瓶肩)或瓶口敞开/瓶身压瘪才算空瓶。
-- depth_insufficient（纵深不足）：前排元气瓶正后方无产品或只有他牌=true；后方仍有元气产品(不限排数)=false；后方被遮挡看不清="unknown"。注意：单排等距正对镜头往往是摆拍，整齐不是合格依据。
+- depth_insufficient（纵深不足）：只看前排元气瓶正后方那一列。不比品牌字样（低分辨率下认不准），比包装视觉族=瓶盖颜色+标签主色+瓶身轮廓。按顺序判：
+  ① 后方是空层板/货架背板/冰柜内壁，或是非饮料形态（零食袋、礼盒、纸盒、日用品瓶、酒瓶、纸箱）→ true（摆拍最典型的样子，实锤）；
+  ② 后方看得见是饮料瓶/罐，但视觉族明显不属于元气家族（红盖可乐、蓝标矿泉水、金棕色瓶、与前排完全不成套且铺满整层）→ true；
+  ③ 后方能看出元气家族视觉族（白/黄/绿/紫/橙盖+浅色透明瓶身，或同款重复多排）→ false。元气自家不同SKU（气泡水细圆瓶/外星人方瓶运动盖/冰茶大瓶）形态不同但都算元气，不得仅因形态与前排不同就判true；
+  ④ 后方被前排遮挡、只见缝隙或一片瓶身，无法确认上述任何一条 → "unknown"，禁止猜测。
+  后方元气与他牌混放、只要确实还有元气产品 → false（定义是"有元气即合格"）。单排等距正对镜头往往是摆拍，整齐不是合格依据。
 - scene_error（场景错误）：合法场景仅限 饮料货架/饮料冰柜(含他司)/割箱堆箱/端架，其余(零食文具货架/收银台/餐区桌面/路边/仓库等)=true，合法=false。
 - is_screen（拍屏幕）：翻拍屏幕/显示器/电视=true（UI、状态栏、机身边框、摩尔纹、拼接缝），否则=false。
 
@@ -285,6 +293,44 @@ def prune_stale(csv_path, sample_ids: set) -> int:
     return dropped
 
 
+def archive_other_versions(csv_path, cur_ver: str) -> tuple:
+    """把非当前 prompt_version 的旧口径行移出主表，归档到 wash_pseudo_<旧版本>.csv。
+
+    为什么必需：改了提示词口径后，新旧标签混在同一列里下游无法分割；而那批旧行是
+    花过 API 额度的，不能直接丢——它们正好是 A/B 对比的基线。--no-resume 也先归档，
+    避免 "w" 覆写抹掉旧基线。主表重写走 .tmp + os.replace，中断不伤已有成果。
+    返回 (归档条数, 归档文件路径列表)。注：切回旧版本时主表已空，会全量重洗，
+    要复用旧结果就把归档文件拷回主表名。
+    """
+    rows = _read_rows(csv_path)
+    if not rows:
+        return 0, []
+    keep = [r for r in rows if str(r.get("prompt_version", "")).strip() == cur_ver]
+    old = [r for r in rows if str(r.get("prompt_version", "")).strip() != cur_ver]
+    if not old:
+        return 0, []
+    by_ver = {}
+    for r in old:
+        by_ver.setdefault(str(r.get("prompt_version", "")).strip() or "unknown", []).append(r)
+    files = []
+    for ver, group in by_ver.items():
+        arch = csv_path.parent / f"{csv_path.stem}_{ver}{csv_path.suffix}"
+        new = not arch.exists()
+        with open(arch, "a", encoding="utf-8-sig", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=CSV_FIELDS, extrasaction="ignore")
+            if new:
+                w.writeheader()
+            w.writerows(group)
+        files.append(arch)
+    tmp = csv_path.parent / (csv_path.name + ".tmp")
+    with open(tmp, "w", encoding="utf-8-sig", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=CSV_FIELDS, extrasaction="ignore")
+        w.writeheader()
+        w.writerows(keep)
+    os.replace(tmp, csv_path)
+    return len(old), files
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Data_Cleaning ⑤VLM 预标（云端 VL 五类伪标签）")
     ap.add_argument("--total", type=int, default=None, help="覆盖抽样总数")
@@ -294,6 +340,12 @@ def main() -> int:
     ap.add_argument("--seed", type=int, default=None)
     ap.add_argument("--mode", default=None, choices=["random", "stratified"],
                     help="抽样模式：random=按类别候选随机抽（默认）；stratified=按 alloc 分层配额")
+    ap.add_argument("--stratum", default=None,
+                    help="定向直抽某个 stratum（如 negative/blackbox），绕开 cand_* 候选过滤；"
+                         "用于负例池可信度这类定向实验，优先于 --mode")
+    ap.add_argument("--tag", default=None,
+                    help="给本次产物文件名加后缀（wash_pseudo_<tag>.csv），把不同抽样池/实验分开存，"
+                         "避免负例池实验与纵深 A/B 混在同一张表里")
     ap.add_argument("--dry-run", action="store_true", help="只抽样+校验图片定位，不调 API")
     ap.add_argument("--no-resume", action="store_true", help="不跳过已洗 image_id，从头重洗")
     ap.add_argument("--keep-failed", action="store_true",
@@ -322,7 +374,18 @@ def main() -> int:
     mode = str(args.mode or samp.get("mode", "random")).lower()
     seed = int(samp.get("seed", common.load_config().get("seed", 42)))
     rows = common.read_csv(common.WORKLIST_PATH)
-    if mode == "stratified":
+    if args.stratum:
+        # 定向直抽：negative/blackbox 池的 cand_* 全为 0，走 random 模式会抽到 0 张，
+        # 所以这里绕开候选过滤，直接按 stratum 取池。用于"业务「无」能不能当负例"这类实验。
+        pool = [r for r in rows if r.get("stratum") == args.stratum]
+        if not pool:
+            log.error("[sample] worklist 里没有 stratum=%s 的行", args.stratum)
+            return 2
+        total = args.total if args.total is not None else int(samp.get("total", 50))
+        picked = random.Random(seed).sample(pool, min(int(total), len(pool)))
+        mode = f"stratum:{args.stratum}"
+        log.info("[sample] 定向 stratum=%s 池=%s 张，抽 %s 张", args.stratum, len(pool), len(picked))
+    elif mode == "stratified":
         alloc = dict(samp.get("alloc", {}))
         total = args.total if args.total is not None else int(samp.get("total", sum(alloc.values())))
         if total != sum(alloc.values()):
@@ -348,8 +411,12 @@ def main() -> int:
             log.warning("[sample] canonical 缺失，剔除：%s", abs_img)
     log.info("[sample] 图片定位成功 %s/%s", len(valid), len(picked))
 
-    csv_path = common.OUTPUTS / cfg.get("output_csv", "wash_pseudo.csv")
-    jsonl_path = common.OUTPUTS / cfg.get("output_jsonl", "wash_pseudo_raw.jsonl")
+    # 产物名：--tag 给文件加后缀，不同实验各存一份（否则两个抽样池的行会混进同一张表）。
+    tag = f"_{args.tag}" if args.tag else ""
+    base, ext = os.path.splitext(cfg.get("output_csv", "wash_pseudo.csv"))
+    jbase, jext = os.path.splitext(cfg.get("output_jsonl", "wash_pseudo_raw.jsonl"))
+    csv_path = common.OUTPUTS / f"{base}{tag}{ext}"
+    jsonl_path = common.OUTPUTS / f"{jbase}{tag}{jext}"
 
     if args.dry_run:
         print("=" * 60)
@@ -357,7 +424,7 @@ def main() -> int:
         print("分层(stratum)分布：")
         for s, n in Counter(r.get("stratum") for r in valid).items():
             print(f"  {s:14s}: {n}")
-        if mode != "stratified":
+        if mode == "random":
             print("摆拍类别候选命中（可共现，一张可属多类）：")
             for c in samp.get("categories", ["empty_bottle", "depth", "scene"]):
                 col = "cand_" + c
@@ -386,6 +453,12 @@ def main() -> int:
         return 2
 
     common.ensure_dirs()
+    # 口径升级先归档：旧 prompt_version 的行移出主表存为基线，本次全量重洗（A/B 对比用）。
+    cur_ver = str(cfg.get("prompt_version", PROMPT_VERSION))
+    archived, arch_files = archive_other_versions(csv_path, cur_ver)
+    if archived:
+        log.warning("[version] 口径=%s：%s 条旧口径行已归档到 %s，本次重洗",
+                    cur_ver, archived, ", ".join(p.name for p in arch_files))
     # 断点续洗：只认 status=ok 为已完成；上次的失败行先清出 CSV 再重跑，避免同 id 重复行。
     ok_ids, failed_ids = resume_state(csv_path)
     sample_ids = {r.get("image_id", "") for r in valid} - {""}
@@ -464,7 +537,9 @@ def main() -> int:
             writer.writerow(row)
             fcsv.flush()
             fjsonl.write(json.dumps({"image_id": iid, "stratum": r.get("stratum"),
-                                     "status": status, "raw": res.get("raw", ""),
+                                     "status": status, "model": api["model"],
+                                     "prompt_version": cur_ver,
+                                     "raw": res.get("raw", ""),
                                      "parsed": res.get("parsed", {})}, ensure_ascii=False) + "\n")
             fjsonl.flush()
             if delay > 0:

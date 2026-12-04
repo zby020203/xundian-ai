@@ -83,5 +83,35 @@
   "seed_provenance_correction": {
     "downgraded_to_seed_draft": 43,
     "reason": "agent初标未经人工逐条签认，不得称真值"
+  },
+  "step5_wash": {
+    "stats": {
+      "skipped": 1,
+      "ok": 49
+    },
+    "label_dist": {
+      "scene": {
+        "pos": 17,
+        "neg": 32
+      },
+      "depth": {
+        "unknown": 8,
+        "pos": 28,
+        "neg": 13
+      },
+      "empty": {
+        "neg": 49
+      },
+      "screen": {
+        "neg": 48,
+        "unknown": 1
+      }
+    },
+    "retried_failed": 0,
+    "stale_rows_pruned": 0,
+    "model": "qwen4-max",
+    "prompt_version": "wash_v2",
+    "mode": "random",
+    "csv": "D:\\Users\\Desktop\\巡店AI\\Data_Cleaning\\outputs\\wash_pseudo.csv"
   }
 }
