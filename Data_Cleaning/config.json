@@ -44,7 +44,7 @@
   "wash": {
     "api": {
       "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
-      "model": "",
+      "model": "qwen4-max",
       "api_key_env": "DASHSCOPE_API_KEY",
       "timeout": 120,
       "max_tokens": 1500,
@@ -60,7 +60,7 @@
       "mode": "random",
       "categories": ["empty_bottle", "depth", "scene"]
     },
-    "prompt_version": "wash_v1",
+    "prompt_version": "wash_v2",
     "output_csv": "wash_pseudo.csv",
     "output_jsonl": "wash_pseudo_raw.jsonl"
   }

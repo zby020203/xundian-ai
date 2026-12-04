@@ -11,11 +11,11 @@
 口径同源（关键）
 ----------------
 复用 audit 识别链路的纯函数口径，保证洗出的标签与识别判定一致：
-- vlm._b64 缩略图、VLMClient._parse 解析、VLMClient._normalize(parsed, []) 关补偿层
-  只做协议归一 + 场景白名单推导；
-- 三态判据与 rules 同源（已离线自检逐例一致）。
+- vlm._b64 缩略图、VLMClient._parse 解析（标签直出，不再走 _normalize 补偿层）；
+- 场景白名单交叉核对复用 vlm.SCENE_WHITELIST（已知枚举集本地镜像），与识别口径同源。
 audit 包 __init__ 轻量（无 torch），vlm/rules 仅依赖 requests/PIL/numpy，正常 import 即可。
-洗数据 PROMPT(wash_v1) 要求强模型**直接输出 depth 枚举**，无需 2B 的 behind 补偿层。
+洗数据 PROMPT(wash_v2) 为**标签直出**：强模型直接输出空瓶/纵深/场景三类摆拍标签 + is_screen，
+无需 2B 的观察补偿层；场景另保留 scene 枚举做白名单交叉核对（QA 旗标）。
 
 三态伪标签
 ----------
@@ -53,40 +53,36 @@ import common
 
 # 正常 import audit 包（vlm.py 有相对导入，不能按文件路径加载）；__init__ 轻量无 torch。
 sys.path.insert(0, str(common.AUDIT))
-from audit import rules, vlm                          # noqa: E402
+from audit import vlm                                 # noqa: E402
 from audit.logutil import get_logger, setup_logging   # noqa: E402
 
 log = get_logger("wash")
 
-PROMPT_VERSION = "wash_v1"
+# 场景白名单与已知枚举集（与 audit/vlm.py 同源；vlm 重构后白名单常量移至 vlm）。
+_SCENE_KNOWN = vlm.SCENE_WHITELIST | {
+    "snack_shelf", "other_shelf", "counter", "table", "outdoor", "storage", "screen", "other"}
 
-# 洗数据提示词：与 audit 五类口径一致，但要求强模型直接输出 depth 枚举（无需 2B 补偿层）。
-# 字段描述只写问句、不写可抄的答案句（防鹦鹉学舌）；看不到的填 unknown，禁止猜测。
-WASH_PROMPT = """你是零售巡店的图像审核员。先观察后结论，看不到的填 unknown，禁止猜测。
-注意：摆拍陈列往往恰恰表现为“单排、等距、正对镜头”，整齐不是合格依据。
+PROMPT_VERSION = "wash_v2"
+
+# 洗数据提示词（标签直出）：强模型直接打摆拍三类标签，口径写进提示词；看不清填 unknown，禁止猜测。
+# 空瓶≥1 即实锤（不设数量门槛）；纵深三态（遮挡=unknown）；场景白名单制；is_screen 作拍屏幕信号+摆拍护栏。
+WASH_PROMPT = """你是零售巡店图像审核员，直接给图片打摆拍问题标签。先看清证据再下结论，看不清的填 unknown，禁止猜测。
 元气森林产品：气泡水、外星人电解质水、维C水、维B水、冰茶、好望水。
-空瓶判据：饮料本身是透明液体；密封透明瓶默认判有液体，仅当液面线清晰可见（液面低于瓶肩）或瓶口敞开/瓶身压瘪才计空瓶。
-纵深判据：前排元气瓶正后方仍有元气产品即合格（不限排数）；后方无产品或只有他牌即纵深不足；后方被遮挡看不清填 unknown。
-场景白名单：仅 饮料货架/饮料冰柜(含他司)/割箱堆箱/端架 为合法陈列位，其余一律场景错误。
+标签口径：
+- empty_bottle（空瓶）：陈列面出现≥1支无液体透明空瓶即 true（1支也实锤），没有=false。密封透明瓶默认有液体，仅当液面线清晰可见(低于瓶肩)或瓶口敞开/瓶身压瘪才算空瓶。
+- depth_insufficient（纵深不足）：前排元气瓶正后方无产品或只有他牌=true；后方仍有元气产品(不限排数)=false；后方被遮挡看不清="unknown"。注意：单排等距正对镜头往往是摆拍，整齐不是合格依据。
+- scene_error（场景错误）：合法场景仅限 饮料货架/饮料冰柜(含他司)/割箱堆箱/端架，其余(零食文具货架/收银台/餐区桌面/路边/仓库等)=true，合法=false。
+- is_screen（拍屏幕）：翻拍屏幕/显示器/电视=true（UI、状态栏、机身边框、摩尔纹、拼接缝），否则=false。
 
-只输出 JSON，字段按序：
-1. around：一句话，陈列面周围是什么非元气商品
-2. behind：一句话，前排元气瓶正后方是什么
-3. empty_obs：一句话，陈列面有无无液体的透明空瓶、约几支
-4. scene：枚举 drink_shelf/drink_freezer/case_display/endcap/snack_shelf/other_shelf/counter/table/outdoor/storage/screen/other/unknown
-5. is_screen：拍屏幕/翻拍=true（UI、状态栏、机身边框、摩尔纹、拼接缝）
-6. empty_bottle_count：整数，依据 empty_obs；没有=0，看不清=-1
-7. depth：枚举 yes(后方有元气)/no(后方无产品或他牌)/unknown(被遮挡看不清)
-8. single_row：元气只摆一排等距正对镜头=true
-9. confidence：0到1
-10. reason：一句中文总结"""
+只输出 JSON：
+{"empty_bottle":true/false,"depth_insufficient":true/false/"unknown","scene_error":true/false,"is_screen":true/false,"scene":"drink_shelf/drink_freezer/case_display/endcap/snack_shelf/other_shelf/counter/table/outdoor/storage/screen/other/unknown","evidence":"一句中文观察依据","confidence":0到1}"""
 
-# 输出 CSV 列：溯源 + 结构化字段（喂模型 A）+ 三态伪标签（喂模型 B）+ 状态。
+# 输出 CSV 列：溯源 + 模型直出标签/证据 + 三态伪标签（喂模型 B）+ 场景白名单核对旗标 + 状态。
 CSV_FIELDS = [
     "image_id", "image_path", "canonical_path", "stratum",
-    "around", "behind", "empty_obs", "scene", "is_screen",
-    "empty_bottle_count", "depth", "single_row", "confidence", "reason",
-    "pseudo_scene", "pseudo_depth", "pseudo_empty", "pseudo_screen",
+    "empty_bottle", "depth_insufficient", "scene_error", "is_screen",
+    "scene", "evidence", "confidence",
+    "pseudo_scene", "pseudo_depth", "pseudo_empty", "pseudo_screen", "scene_disagree",
     "label_source", "model", "prompt_version", "status", "error", "washed_at",
 ]
 
@@ -128,28 +124,34 @@ def sample_random(rows: list, categories: list, total: int, seed: int) -> list:
     return picked
 
 
-def derive_tri_state(norm: dict) -> dict:
-    """从归一化字段推导每类三态伪标签，判据与 rules 同源。
+def _bool(x) -> bool:
+    return str(x).strip().lower() in ("true", "1", "yes", "y", "是")
+
+
+def derive_tri_state(p: dict) -> dict:
+    """从模型直出标签推导每类三态伪标签（标签直出口径）。
 
     1=positive, 0=negative, ""=unknown/不适用（排除出训练）。
-    拍屏时场景/纵深/空瓶判定不适用（主问题归套拍-相似图），置 ""。
+    - 空瓶：≥1 即实锤（模型 empty_bottle 布尔）。
+    - 纵深：true→1 / false→0 / unknown→""（遮挡不判，绝不当负样本）。
+    - 场景：模型直出 scene_error 为标签；另用 scene 枚举按白名单交叉核对，
+      不一致置 scene_disagree=1 供人工优先复核（QA 旗标，不覆盖标签）。
+    - 拍屏(is_screen)时摆拍三类不适用，置 ""（主问题归套拍-相似图）。
     """
-    is_screen = bool(norm.get("is_screen"))
-    out = {"screen": 1 if is_screen else 0}
-    if is_screen or not norm.get("scene_known"):
-        out["scene"] = ""
-    else:
-        out["scene"] = 1 if norm.get("scene_error") else 0
+    is_screen = _bool(p.get("is_screen"))
+    out = {"screen": 1 if is_screen else 0, "disagree": ""}
     if is_screen:
-        out["depth"] = ""
-    else:
-        d = str(norm.get("depth", "unknown")).lower()
-        out["depth"] = 1 if d == "no" else (0 if d == "yes" else "")
-    if is_screen:
-        out["empty"] = ""
-    else:
-        n = int(norm.get("empty_bottle_count", -1))
-        out["empty"] = "" if n < 0 else (1 if n > 0 else 0)
+        out["scene"] = out["depth"] = out["empty"] = ""
+        return out
+    out["empty"] = 1 if _bool(p.get("empty_bottle")) else 0
+    d = str(p.get("depth_insufficient", "unknown")).strip().lower()
+    out["depth"] = 1 if d in ("true", "yes", "1") else (0 if d in ("false", "no", "0") else "")
+    model_err = _bool(p.get("scene_error"))
+    out["scene"] = 1 if model_err else 0
+    scene = str(p.get("scene", "unknown")).strip().lower()
+    if scene in _SCENE_KNOWN:
+        derived_err = scene not in vlm.SCENE_WHITELIST
+        out["disagree"] = 1 if derived_err != model_err else 0
     return out
 
 
@@ -361,17 +363,18 @@ def main() -> int:
                 "washed_at": time.strftime("%Y-%m-%d %H:%M:%S"),
             })
             if status == "ok":
-                norm = vlm.VLMClient._normalize(res["parsed"], [])
-                norm["status"] = "ok"
-                for k in ("around", "behind", "empty_obs", "scene", "is_screen",
-                          "empty_bottle_count", "depth", "single_row", "confidence", "reason"):
-                    row[k] = norm.get(k, "")
-                tri = derive_tri_state(norm)
+                p = res["parsed"]
+                for k in ("empty_bottle", "depth_insufficient", "scene_error",
+                          "is_screen", "scene", "evidence", "confidence"):
+                    row[k] = p.get(k, "")
+                tri = derive_tri_state(p)
                 row["pseudo_scene"] = tri["scene"]
                 row["pseudo_depth"] = tri["depth"]
                 row["pseudo_empty"] = tri["empty"]
                 row["pseudo_screen"] = tri["screen"]
-                for k, v in tri.items():
+                row["scene_disagree"] = tri["disagree"]
+                for k in ("scene", "depth", "empty", "screen"):
+                    v = tri[k]
                     label_dist[k]["unknown" if v == "" else ("pos" if v == 1 else "neg")] += 1
             writer.writerow(row)
             fcsv.flush()
